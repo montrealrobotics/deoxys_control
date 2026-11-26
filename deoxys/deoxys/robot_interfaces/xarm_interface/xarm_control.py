@@ -37,6 +37,10 @@ class XArmRobot:
         self._joint_acc = math.radians(500)
         self._cmd_cnt = 0
         self.robot_mode = robot_mode
+        self._limit_margin = math.radians(1.0)
+        self._clamped = set()
+        self._last_move_to = None
+        self._stopped_reported = False
 
         if self.robot_mode == 6:
             self.max_delta = 0.1
@@ -47,7 +51,14 @@ class XArmRobot:
             from xarm.wrapper import XArmAPI
             from xarm.core import XCONF
 
-            self.robot = XArmAPI(ip, is_radian=True)
+            try:
+                self.robot = XArmAPI(ip, is_radian=True)
+            except Exception as e:
+                logger.error(f"Cannot connect to the xArm at {ip} ({e}). Check the arm is powered on and that "
+                             f"its IP matches the xArm controller IP in the launcher's Settings")
+                raise SystemExit(1)
+            logger.info(f"Connected to xArm {self.robot.sn} (xArm{self.robot.axis}, firmware "
+                        f"{self.robot.version}) at {ip}")
             self.robot_config = XCONF()
             self.device_type = (
                 int("{}1305".format(self.robot.axis))
@@ -62,6 +73,7 @@ class XArmRobot:
             )
         else:
             self.robot = None
+            self.joint_limit = []
 
         self._clear_error_states()
 
@@ -154,15 +166,19 @@ class XArmRobot:
                 gripper_command = self.target_command["gripper"]
                 action_type = self.target_command["action_type"]
 
+            self._check_stopped()
+
             if action_type == ActionType.delta:
+                self._last_move_to = None
                 joint_delta = target_joints - current_state.joints()
                 norm = np.linalg.norm(joint_delta)
                 delta = joint_delta / norm * self.max_delta if norm > self.max_delta else joint_delta
 
                 if not np.all(delta == 0):
                     self._set_delta_position(current_state.joints() + delta)
-            else:
-                self._set_position(self.target_command["joints"])
+            elif self._last_move_to is None or not np.allclose(target_joints, self._last_move_to):
+                if self._set_position(target_joints) == 0:
+                    self._last_move_to = np.array(target_joints)
 
             if self.use_gripper and gripper_command is not None:
                 self._gripper_obj.set_position(gripper_command, wait=False)
@@ -195,11 +211,39 @@ class XArmRobot:
         """Non-blocking error clear optimized for the real-time background thread."""
         if self.robot is None:
             return
-        logger.warning("Attempting hot-reset of xArm error flags...")
+        logger.warning(f"Attempting hot-reset of xArm error flags (error code {self.robot.error_code}, "
+                       f"warning code {self.robot.warn_code}, mode {self.robot.mode}, state {self.robot.state})...")
         self.robot.clean_error()
         self.robot.clean_warn()
         self.robot.motion_enable(True)
+        # An error drops the arm to mode 0
+        self.robot.set_mode(self.robot_mode)
         self.robot.set_state(state=0)
+        self._cmd_cnt = 0  # ease back in: the first command after the reset is a slow, waited move
+        self._stopped_reported = False
+
+    def _check_stopped(self) -> None:
+        if self.robot is None or self.robot.error_code != 0:
+            return
+        stopped = self.robot.state == 4 or self.robot.mode != self.robot_mode
+        if stopped and not self._stopped_reported:
+            logger.error(f"xArm is stopped or in the wrong mode (state {self.robot.state}, mode {self.robot.mode}, "
+                         f"no error code) and ignores commands: restart the xArm controller to re-enable it")
+        self._stopped_reported = stopped
+
+    def _within_limits(self, joints: np.ndarray) -> np.ndarray:
+        joints = np.array(joints, dtype=np.float64)
+        for i, (lower, upper) in enumerate(self.joint_limit[: len(joints)]):
+            held = np.clip(joints[i], lower + self._limit_margin, upper - self._limit_margin)
+            if held != joints[i]:
+                if i not in self._clamped:
+                    logger.warning(f"J{i + 1} held at its limit ({math.degrees(held):.1f} deg): the target "
+                                   f"({math.degrees(joints[i]):.1f} deg) is out of range")
+                    self._clamped.add(i)
+                joints[i] = held
+            else:
+                self._clamped.discard(i)
+        return joints
 
     def _set_mode(self, mode) -> None:
         if self.robot is None:
@@ -250,6 +294,7 @@ class XArmRobot:
         if self.robot is None:
             return
 
+        joints = self._within_limits(joints)
         wait_ = True if self._cmd_cnt == 0 else False
         if self.robot_mode == 6:
             jnt_spd = 0.2 if self._cmd_cnt < 20 else self._joint_speed
@@ -262,11 +307,12 @@ class XArmRobot:
             logger.error(f"set_servo_angle_j hardware error status: {ret}")
             self._handle_runtime_error()
 
-    def _set_position(self, joints: np.ndarray) -> None:
+    def _set_position(self, joints: np.ndarray) -> int:
         vel = 0.3
         if self.robot is None:
-            return
-        ret = self.robot.set_servo_angle(angle=joints, speed=vel, wait=True, is_radian=True)
+            return 0
+        ret = self.robot.set_servo_angle(angle=self._within_limits(joints), speed=vel, wait=True, is_radian=True)
         if ret in [1, 9]:
             logger.error(f"set_servo_angle hardware error status: {ret}")
             self._handle_runtime_error()
+        return ret
